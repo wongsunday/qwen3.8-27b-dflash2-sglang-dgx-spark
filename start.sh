@@ -37,6 +37,19 @@ server_args=(
   --enable-metrics
 )
 
+# Without this, SGLang sizes the KV pool to fill MEM_FRACTION_STATIC, which on a
+# 128 GB unified-memory box means ~61 GB of KV for four concurrent full-context
+# requests. Cap it to what the workload actually needs.
+if [[ -n "${MAX_TOTAL_TOKENS:-}" ]]; then
+  server_args+=(--max-total-tokens "${MAX_TOTAL_TOKENS}")
+fi
+
+# Qwen3.8 defaults enable_thinking=true. Reasoning tokens accept far worse than
+# code under speculative decoding, so the default is a throughput decision.
+if [[ -n "${DEFAULT_CHAT_TEMPLATE_KWARGS:-}" ]]; then
+  server_args+=(--default-chat-template-kwargs "${DEFAULT_CHAT_TEMPLATE_KWARGS}")
+fi
+
 if [[ "${MODE}" == "dflash" ]]; then
   server_args+=(
     --speculative-algorithm DFLASH
@@ -77,8 +90,8 @@ docker image inspect "${LOCAL_IMAGE}" >/dev/null 2>&1 || {
   exit 1
 }
 
-target_snapshot="${HF_CACHE}/hub/models--Qwen--Qwen3.8-27B/snapshots/${MODEL_REVISION}"
-draft_snapshot="${HF_CACHE}/hub/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/${DRAFT_MODEL_REVISION}"
+target_snapshot="$(snapshot_dir "${MODEL_ID}" "${MODEL_REVISION}")"
+draft_snapshot="$(snapshot_dir "${DRAFT_MODEL_ID}" "${DRAFT_MODEL_REVISION}")"
 if [[ ! -d "${target_snapshot}" || ( "${MODE}" == "dflash" && ! -d "${draft_snapshot}" ) ]]; then
   echo "Pinned model files are not prepared in ${HF_CACHE}."
   echo "Run ./download.sh first; it is resumable and may take a long time."

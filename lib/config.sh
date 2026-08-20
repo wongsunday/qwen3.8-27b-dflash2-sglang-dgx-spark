@@ -16,6 +16,15 @@ LOG_FILE="${LOG_FILE:-${RECIPE_DIR}/.sglang.log}"
 PID_FILE="${PID_FILE:-${RECIPE_DIR}/.sglang.container-id}"
 READY_URL="http://127.0.0.1:${PORT}/v1/models"
 
+# Map "org/name" to its cache path so MODEL_ID can be overridden without
+# editing the scripts that consume it.
+snapshot_dir() {
+  local model="$1"
+  local revision="$2"
+  printf '%s/hub/models--%s/snapshots/%s' \
+    "${HF_CACHE}" "${model//\//--}" "${revision}"
+}
+
 case "${MODE}" in
   dflash|baseline) ;;
   *)

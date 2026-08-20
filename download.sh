@@ -28,7 +28,13 @@ hf_download() {
     echo "Neither the hf CLI nor Docker is available for model download." >&2
     return 127
   }
-  docker image inspect "${BASE_IMAGE}" >/dev/null 2>&1 || {
+  # Prefer the pinned base, but the local derivative is built FROM it and
+  # carries the same hf CLI, so fall back rather than forcing a base re-pull.
+  local image="${BASE_IMAGE}"
+  if ! docker image inspect "${image}" >/dev/null 2>&1; then
+    image="${LOCAL_IMAGE}"
+  fi
+  docker image inspect "${image}" >/dev/null 2>&1 || {
     echo "Missing pinned download image; run ./prepare.sh first." >&2
     return 1
   }
@@ -42,11 +48,11 @@ hf_download() {
     --user "$(id -u):$(id -g)" \
     --entrypoint hf \
     -e HOME=/tmp \
-    -e HF_HOME=/root/.cache/huggingface \
+    -e HF_HOME=/hf \
     -e HF_HUB_DISABLE_XET \
     "${token_args[@]}" \
-    -v "${HF_CACHE}:/root/.cache/huggingface" \
-    "${BASE_IMAGE}" \
+    -v "${HF_CACHE}:/hf" \
+    "${image}" \
     download "${model}" --revision "${revision}"
 }
 
@@ -70,8 +76,8 @@ download_with_retries() {
 download_with_retries "${MODEL_ID}" "${MODEL_REVISION}"
 download_with_retries "${DRAFT_MODEL_ID}" "${DRAFT_MODEL_REVISION}"
 
-target_snapshot="${HF_CACHE}/hub/models--Qwen--Qwen3.8-27B/snapshots/${MODEL_REVISION}"
-draft_snapshot="${HF_CACHE}/hub/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/${DRAFT_MODEL_REVISION}"
+target_snapshot="$(snapshot_dir "${MODEL_ID}" "${MODEL_REVISION}")"
+draft_snapshot="$(snapshot_dir "${DRAFT_MODEL_ID}" "${DRAFT_MODEL_REVISION}")"
 [[ -d "${target_snapshot}" ]] || { echo "Missing target snapshot: ${target_snapshot}"; exit 1; }
 [[ -d "${draft_snapshot}" ]] || { echo "Missing draft snapshot: ${draft_snapshot}"; exit 1; }
 
