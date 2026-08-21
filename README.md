@@ -1,109 +1,126 @@
-# Qwen3.8-27B BF16 + DFlash 2 + SGLang on DGX Spark
+# Qwen3.8-27B + DFlash 2 + SGLang on DGX Spark
 
-Reproducible DGX Spark recipe for serving the original-precision
-`Qwen/Qwen3.8-27B` checkpoint with `z-lab/Qwen3.8-27B-DFlash2` through an
-OpenAI-compatible SGLang endpoint.
+Reproducible DGX Spark recipe for serving `Qwen3.8-27B` with the
+[`z-lab/Qwen3.8-27B-DFlash2`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)
+block-diffusion drafter behind an OpenAI-compatible SGLang endpoint.
 
-## Why this exact stack
+Two profiles ship here. NVFP4 is the fast one; BF16 is the reference control
+used to verify that speculation is not changing what the model produces.
 
-- The target is the official BF16 checkpoint (`dtype: bfloat16`), pinned at
-  `1d4bf0f...`; its weight files total about 55.6 GB.
-- The DFlash 2 draft is also BF16, pinned at `50307d4...`; its weights total
-  about 3.85 GB and its config declares block size 8, five draft layers,
-  grouped convolution, and the new candidate selector.
-- SGLang DFlash 2 support merged on 2026-08-19 in commit `c14312a...`.
-- The newest published ARM64/CUDA 13 image at research time was built one day
-  earlier at `c0b6474b...`. `Dockerfile` therefore makes a small local
-  derivative: it reuses that pinned CUDA/PyTorch/FlashInfer stack and advances
-  the editable SGLang checkout to the exact DFlash 2 merge.
-- The still-open quantized-LM-head follow-up is not required here. That is why
-  this recipe uses BF16 rather than the incompatible NVFP4 target from the
-  earlier experiment.
+| Profile | Target | Weights | Purpose |
+|---|---|---:|---|
+| `config/nvfp4.env` | [`RadixArk/Qwen3.8-27B-NVFP4`](https://huggingface.co/RadixArk/Qwen3.8-27B-NVFP4) | 21.3 GB | production |
+| `config/default.env` | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | 52.3 GB | BF16 control |
 
-The published H200 and Mac figures are evidence for the method, not a DGX Spark
-speed promise. BF16 moves substantially more target weights per verification
-pass than FP8/NVFP4, so the Spark result must be measured directly.
+## Measured throughput
 
-## Prepare without interrupting another server
+DGX Spark (GB10, 128 GB unified memory), concurrency 1–4, 512-token completions,
+loopback on the serving host, authoritative `usage.completion_tokens`, median of
+2 repeats. Measured with
+[local-llm-benchmark](https://github.com/wongsunday/local-llm-benchmark).
 
-Both steps are resumable and can run while another model service is still up:
+### NVFP4 + DFlash 2, thinking off
+
+| Workload | Concurrency | Per-stream tok/s | Aggregate tok/s | TTFT |
+|---|---:|---:|---:|---:|
+| code | 1 | 52.89 | 52.89 | 207 ms |
+| code | 2 | 52.98 | 105.32 | 600 ms |
+| code | 4 | 43.03 | 123.16 | 259 ms |
+| prose | 1 | 22.75 | 22.75 | 203 ms |
+| prose | 2 | 20.75 | 40.39 | 219 ms |
+| prose | 4 | 19.59 | 74.61 | 232 ms |
+
+Per-stream code throughput holds flat through concurrency 2 and only degrades at
+4, so a single stream does not saturate the box. Aggregate peaks at 123 tok/s on
+code and 75 tok/s on prose.
+
+### Why there is no single number
+
+Decode throughput here is `acceptance_length / pass_time`. Pass time is roughly
+constant because the drafter always proposes a block of 8, so the rate is set by
+how predictable the output is — which is a property of the workload, not of any
+tuning. Two things move it more than any flag in this repo:
+
+- **Workload.** Code accepts roughly twice as well as prose. Same server, same
+  settings, 2.3x apart.
+- **Thinking mode.** Qwen3.8 defaults `enable_thinking=true`. Reasoning tokens
+  accept poorly: code measures 44.11 tok/s with thinking on versus 52.89 with it
+  off. The nvfp4 profile turns it off; callers can opt back in per request.
+
+Quote a rate only with its workload and thinking state attached.
+
+### BF16 reference points
+
+Same harness, built-in prompt mix, 256-token completions, thinking on:
+
+| Config | Decode | TTFT |
+|---|---:|---:|
+| BF16, no speculation | 4.584 tok/s | 802 ms |
+| BF16 + DFlash 2 | 11.615 tok/s | 505 ms |
+
+The BF16 baseline sits at about 88% of GB10's ~273 GB/s memory bandwidth, so
+non-speculative BF16 has essentially no tuning headroom left. Everything past
+that comes from speculation and from moving fewer weight bytes per pass.
+
+## Requirements
+
+- DGX Spark or another GB10 host, 128 GB unified memory
+- Docker with the NVIDIA container runtime
+- ~25 GB disk for NVFP4, or ~56 GB for BF16
+- Optional `HF_TOKEN` in `~/.bashrc` to avoid anonymous rate limits
+
+**SGLang must be at least `1cf2b8c`.** The NVFP4 checkpoint quantizes `lm_head`
+to 4 bits, and the DFlash 2 selector could not project through a quantized head
+until [PR #35462](https://github.com/sgl-project/sglang/pull/35462) merged via
+[#35496](https://github.com/sgl-project/sglang/pull/35496) on 2026-08-20. Earlier
+pins fail at draft-graph capture. `prepare.sh` builds a local derivative of the
+pinned ARM64/CUDA 13 base at that commit; the base's CUDA/PyTorch/FlashInfer
+stack is reused as-is.
+
+## Quick start
 
 ```bash
-./prepare.sh
-./download.sh
+set -a; . config/nvfp4.env; set +a
+
+./prepare.sh          # build the pinned SGLang image
+./download.sh         # fetch target + draft, resumable
+./start.sh            # serve on :8888
+./smoke.sh            # API, reasoning, DFlash metrics
 ```
 
-For a long preparation on the Spark, use a named session:
+`prepare.sh` and `download.sh` are resumable and safe to run while another model
+is still being served; only `start.sh` needs the memory. Use `tmux` for long
+preparation runs.
+
+For the BF16 control, skip the `set -a` line and use the defaults.
+
+## Benchmarking
 
 ```bash
-tmux new-session -s qwen38-dflash2
-./prepare.sh 2>&1 | tee .prepare.log
-./download.sh 2>&1 | tee .download.log
+python3 /path/to/local-llm-benchmark/bench_vllm_quick.py \
+  --base-url http://127.0.0.1:8888/v1 \
+  --model qwen38-27b-nvfp4-dflash2 \
+  --max-tokens 512 --concurrency 1 2 4 --repeats 3 --require-usage \
+  --prompts-file prompts/code.json
 ```
 
-Attach later with `tmux attach -t qwen38-dflash2`.
+`prompts/code.json` and `prompts/prose.json` are the two reference workloads
+above. The resolved prompt set is recorded in the result JSON, so a stored rate
+always carries the workload that produced it.
 
-## Activate
-
-BF16 target + draft needs the majority of the Spark's unified memory. Stop any
-other GPU inference service before launch, then:
+To A/B against the control, change only `MODE`:
 
 ```bash
-./start.sh
-./smoke.sh
+MODE=baseline ./start.sh && ./benchmark.sh && ./stop.sh
+MODE=dflash   ./start.sh && ./benchmark.sh
 ```
 
-The default endpoint is `http://127.0.0.1:8888/v1` and the served model name is
-`qwen38-27b-bf16-dflash2`. Machine-local overrides belong in ignored `.env`:
+## Output equivalence
+
+DFlash 2 verification is designed to preserve the target distribution. This
+checks that in practice, on greedy prompts:
 
 ```bash
-cp .env.example .env
-```
-
-`start.sh` never places an HF token value in Docker arguments. It passes only
-the environment variable name when a token is already present.
-
-## Prove the useful claims
-
-### 1. API, reasoning, and DFlash metrics
-
-```bash
-./smoke.sh
-docker logs qwen3.8-27b-bf16-dflash2-sglang | grep -Ei 'dflash|accept'
-```
-
-### 2. BF16 baseline versus DFlash 2 throughput
-
-The included benchmark wrapper runs on the serving host, so timings exclude
-LAN transport. It uses the sibling `local-llm-benchmark` harness and requires
-authoritative `usage.completion_tokens`:
-
-```bash
-MAX_TOKENS=1024 CONCURRENCY='1 2 4' REPEATS=3 ./benchmark.sh
-```
-
-For a fair A/B, keep every setting constant and change only `MODE`:
-
-```bash
-MODE=baseline ./start.sh
-./benchmark.sh
-./stop.sh
-
-MODE=dflash ./start.sh
-./benchmark.sh
-```
-
-Raw benchmark JSON remains under the benchmark repository's ignored `results/`
-directory. Record execution location, model revisions, SGLang commit, mode,
-context length, and concurrency with any reported number.
-
-### 3. Deterministic output equivalence
-
-Capture the non-speculative BF16 target, restart with DFlash 2, and compare the
-same greedy prompts:
-
-```bash
-mkdir -p results
 MODE=baseline ./start.sh
 ./equivalence.py capture results/baseline.json
 ./stop.sh
@@ -112,64 +129,62 @@ MODE=dflash ./start.sh
 ./equivalence.py compare results/baseline.json
 ```
 
-This is a practical regression check. “Lossless” means DFlash verification
-preserves the target distribution; it does not mean two independently sampled
-temperature-positive requests must be text-identical.
+BF16 + DFlash 2 passes byte-for-byte. **NVFP4 will not** — W4A4 changes the
+arithmetic, so treat that comparison as a quality judgement rather than a
+pass/fail gate.
 
-## Initial DGX Spark validation (2026-08-19)
+## Memory
 
-The pinned recipe was run on a 128 GB DGX Spark with its host-local loopback
-endpoint. These are narrow operational A/B results, not universal model scores:
+`--max-total-tokens` is, per SGLang's own help, "automatically calculated based
+on the memory usage fraction" when unset. Left alone it grows the KV pool to fill
+`MEM_FRACTION_STATIC`, which on a 128 GB box means ~61 GB of KV provisioned for
+`MAX_RUNNING_REQUESTS x CONTEXT_LENGTH` — four concurrent full-context requests.
 
-| Mode | Decode rate | TTFT | Completion evidence |
-|---|---:|---:|---|
-| BF16 baseline | 4.584 tok/s | 802 ms | 256 authoritative usage tokens |
-| BF16 + DFlash 2 | 11.615 tok/s | 505 ms | 256 authoritative usage tokens |
+The nvfp4 profile caps it at one full-context stream:
 
-That initial one-repeat, concurrency-1 result is a 2.534x speedup. A separate
-three-prompt greedy comparison passed byte-for-byte output equivalence. The
-DFlash smoke request reported a 3.775-token mean acceptance length; acceptance
-varies by prompt and should be recorded alongside throughput.
+| | Uncapped | `MAX_TOTAL_TOKENS=262144` |
+|---|---:|---:|
+| KV cache | 61.2 GB | 13.0 GB |
+| System memory used | 112.3 GB | 64.6 GB |
+| Prose throughput | 22.76 tok/s | 22.80 tok/s |
 
-Startup also confirmed the full runtime contract: the target loaded as BF16
-(52.27 GB), the draft loaded as `DFlash2DraftModel` (3.64 GB), block size 8 and
-five draft layers were active, fused KV materialization was enabled, native
-262,144-token context was exposed, and `/v1/models` returned HTTP 200.
+47.7 GB reclaimed at no measurable throughput cost. KV runs ~49.6 KB/token here,
+counting both the FP8 full-attention pool and the bf16 linear-layer pool. Raise
+`MAX_TOTAL_TOKENS` if you actually serve concurrent long-context streams; note
+that at exactly `CONTEXT_LENGTH` a single maximal request leaves no slack for the
+reserved decode tokens or the prefix cache.
+
+Do not raise `MEM_FRACTION_STATIC` above 0.90 on GB10 — 0.95 is reported to cause
+hardware resets during draft-graph capture.
 
 ## Defaults worth tuning one at a time
 
-| Setting | Default | Reason |
-|---|---:|---|
-| `DTYPE` | `bfloat16` | Original published target precision |
-| `CONTEXT_LENGTH` | `262144` | Native Qwen3.8 context; no YaRN extension |
-| `MEM_FRACTION_STATIC` | `0.80` | Conservative first boot on 128 GB unified memory |
-| `MAX_RUNNING_REQUESTS` | `4` | Practical initial concurrency cap |
-| `DFLASH_BLOCK_SIZE` | `8` | Matches the pinned draft config |
-| target/draft attention | `triton` | Conservative GB10-compatible first boot |
-| prefill CUDA graphs | disabled | Avoids a 58-shape, roughly 15-minute Spark first-boot capture; decode graphs remain enabled |
-| `MODE` | `dflash` | Production candidate; `baseline` is the control |
+| Setting | nvfp4 | Reason |
+|---|---|---|
+| `DTYPE` | `auto` | precision comes from `quantization_config` |
+| `CONTEXT_LENGTH` | `262144` | native; no YaRN extension |
+| `MEM_FRACTION_STATIC` | `0.90` | 0.95 resets the hardware |
+| `MAX_TOTAL_TOKENS` | `262144` | one full-context stream |
+| `MAX_RUNNING_REQUESTS` | `4` | initial concurrency cap |
+| `DFLASH_BLOCK_SIZE` | `8` | matches the pinned draft config |
+| attention backend | `triton` | conservative GB10-compatible default |
+| prefill CUDA graphs | disabled | avoids a ~15 min first-boot capture |
 
-After the first clean run, test only one change at a time: attention backend,
-static memory fraction, CUDA graph shape, then concurrency. Keep startup health,
-TTFT, per-stream decode rate, aggregate rate, acceptance length, completion
-status, and output-equivalence results together.
+The attention backend and prefill CUDA graphs are the two largest untested
+levers. Prefill measured ~1,200 tok/s on a 39.6k-token prompt, which is slow and
+independent of the decode numbers above, since those use short prompts.
 
-## Stop and inspect
+## Credits
 
-```bash
-./stop.sh
-docker logs qwen3.8-27b-bf16-dflash2-sglang
-```
-
-Stopping leaves the container available for post-mortem logs. A later start
-archives its logs to `.last-container.log` before replacing the stopped
-container.
-
-## Primary references
+The NVFP4 target, the `mem-fraction-static 0.90` limit, and the
+`mamba-radix-cache-strategy extra_buffer` requirement all come from
+[MiaAI-Lab/Qwen3.8-27B-SGLang-DGX-Spark](https://github.com/MiaAI-Lab/Qwen3.8-27B-SGLang-DGX-Spark),
+which serves the same checkpoint with a different design point — no KV cap, sized
+for concurrent million-token contexts.
 
 - [DFlash 2 announcement](https://inco.ai/blog/dflash2/)
 - [DFlash reference repository](https://github.com/z-lab/dflash)
-- [SGLang DFlash 2 merge](https://github.com/sgl-project/sglang/pull/35371)
-- [SGLang quantized-head follow-up](https://github.com/sgl-project/sglang/pull/35462)
-- [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)
-- [Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)
+
+## License
+
+MIT. See [LICENSE](LICENSE).
